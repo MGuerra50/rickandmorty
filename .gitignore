@@ -1,0 +1,14 @@
+node_modules/
+.expo/
+.npm-cache/
+.tools/
+.validation/
+dist/
+dist-android/
+entrega/
+*.log
+*.zip
+.DS_Store
+Thumbs.db
+.env
+.env.*
