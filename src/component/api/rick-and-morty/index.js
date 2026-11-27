@@ -1,3 +1,4 @@
+import { getCachedEpisode, getCachedEpisodes, setCachedEpisodes } from '../../../utils/episodeCache'
 import { apiQueue, cancellation, pauseRequests } from '../../../utils/requestQueue'
 
 const baseURL = 'https://rickandmortyapi.com/api/'
@@ -5,6 +6,16 @@ const timeout = 15000
 const cacheDuration = 5 * 60 * 1000
 const cache = new Map()
 const pending = new Map()
+
+const normalizeUrl = (path) => (path.startsWith(baseURL) ? path : `${baseURL}${path.replace(/^\/+/, '')}`)
+
+const getEpisodeIdFromUrl = (url) => {
+  const match = typeof url === 'string' ? url.match(/^https:\/\/rickandmortyapi\.com\/api\/episode\/(\d+)\/?$/) : null
+  const id = match ? Number(match[1]) : null
+  return Number.isSafeInteger(id) && id > 0 ? id : null
+}
+
+const isEpisodeUrl = (url) => typeof url === 'string' && url.startsWith(`${baseURL}episode/`)
 
 class ApiError extends Error {
   constructor(message, status, retryAfter = 0) {
@@ -25,7 +36,12 @@ const readCache = (url) => {
   return entry.data
 }
 
-const storeResponse = (url, data) => {
+const storeResponse = async (url, data) => {
+  if (isEpisodeUrl(url)) {
+    const records = Array.isArray(data) ? data : data?.results || [data]
+    await setCachedEpisodes(records)
+    return
+  }
   const expiresAt = Date.now() + cacheDuration
   cache.set(url, { data, expiresAt })
   const records = Array.isArray(data) ? data : data.results || [data]
@@ -118,18 +134,25 @@ const subscribe = (entry, signal) => new Promise((resolve, reject) => {
   if (signal?.aborted) cancel()
 })
 
-const request = (path, { signal, emptyOn404 = false } = {}) => {
-  if (signal?.aborted) return Promise.reject(cancellation())
-  const url = path.startsWith(baseURL) ? path : `${baseURL}${path}`
-  const cached = readCache(url)
-  if (cached !== undefined) return Promise.resolve(cached)
+const request = async (path, { signal, emptyOn404 = false } = {}) => {
+  if (signal?.aborted) throw cancellation()
+  const url = normalizeUrl(path)
+  const episodeId = getEpisodeIdFromUrl(url)
+  if (episodeId !== null) {
+    const cachedEpisode = await getCachedEpisode(episodeId)
+    if (signal?.aborted) throw cancellation()
+    if (cachedEpisode !== undefined) return cachedEpisode
+  } else if (!isEpisodeUrl(url)) {
+    const cached = readCache(url)
+    if (cached !== undefined) return cached
+  }
 
   let entry = pending.get(url)
   if (!entry || entry.controller.signal.aborted) {
     entry = { controller: new AbortController(), subscribers: 0, settled: false }
     entry.promise = fetchWithRetry(url, entry.controller.signal, emptyOn404)
-      .then((data) => {
-        storeResponse(url, data)
+      .then(async (data) => {
+        await storeResponse(url, data)
         return data
       })
       .finally(() => {
@@ -148,11 +171,14 @@ export const getIdFromUrl = (url) => {
 }
 
 const getMultiple = async (resource, ids, signal) => {
+  if (signal?.aborted) throw cancellation()
   const uniqueIds = [...new Set(ids)].filter((id) => Number.isSafeInteger(id) && id > 0)
-  const records = new Map()
+  const records = resource === 'episode' ? await getCachedEpisodes(uniqueIds) : new Map()
+  if (signal?.aborted) throw cancellation()
   const missing = []
   for (const id of uniqueIds) {
-    const cached = readCache(`${baseURL}${resource}/${id}`)
+    if (records.has(id)) continue
+    const cached = resource === 'episode' ? undefined : readCache(`${baseURL}${resource}/${id}`)
     if (cached) records.set(id, cached)
     else missing.push(id)
   }
@@ -165,7 +191,7 @@ const getMultiple = async (resource, ids, signal) => {
   }
 
   if (signal?.aborted) throw cancellation()
-  return uniqueIds.map((id) => records.get(id))
+  return uniqueIds.map((id) => records.get(id)).filter(Boolean)
 }
 
 export const getCharacter = ({ name = '', status = '', page = 1, signal } = {}) =>
